@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""sqlx: 只读批量导出工具（按主键游标分批 SELECT -> Excel/CSV），复用 sqlq 安全护栏。"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+TOOLS_DIR = Path(__file__).resolve().parent
+_loader = importlib.machinery.SourceFileLoader("sqlq_core", str(TOOLS_DIR / "sqlq"))
+_spec = importlib.util.spec_from_loader("sqlq_core", _loader)
+assert _spec is not None
+sqlq = importlib.util.module_from_spec(_spec)
+_loader.exec_module(sqlq)
+
+BATCH_SIZE = 500
+DEFAULT_MAX_ROWS = 20_000
+HARD_MAX_ROWS = 50_000
+EXPORT_MAX_TOTAL_ROWS = 1_000_000
+KEY_RE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$")
+TOP_LEVEL_FORBIDDEN_RE = re.compile(r"\b(ORDER\s+BY|GROUP\s+BY|LIMIT|HAVING|UNION)\b", re.IGNORECASE)
+FILENAME_BAD_RE = re.compile(r"[\\/:*?\"<>|\s]+")
+
+
+class ExportError(ValueError):
+    pass
+
+
+def _top_level_view(sql: str) -> str:
+    """返回与原 SQL 等长的字符串：引号内与括号内字符替换为空格，便于定位顶层关键字。"""
+    out: list[str] = []
+    depth = 0
+    quote = ""
+    i = 0
+    while i < len(sql):
+        ch = sql[i]
+        if quote:
+            if ch == "\\" and i + 1 < len(sql):
+                out.append("  ")
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            out.append(" ")
+        elif ch in ("'", '"', "`"):
+            quote = ch
+            out.append(" ")
+        elif ch == "(":
+            depth += 1
+            out.append(" ")
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            out.append(" ")
+        else:
+            out.append(ch if depth == 0 else " ")
+        i += 1
+    return "".join(out)
+
+
+def split_base_sql(sql: str) -> tuple[str, str]:
+    clean = sql.strip()
+    if not re.match(r"^\s*SELECT\b", clean, re.IGNORECASE):
+        raise ExportError("sqlx 只接受 SELECT 语句。")
+    view = _top_level_view(clean)
+    m = re.search(r"\bWHERE\b", view, re.IGNORECASE)
+    if not m:
+        raise ExportError("导出 SQL 必须带 WHERE 条件（精确限定查询范围）。")
+    bad = TOP_LEVEL_FORBIDDEN_RE.search(view[m.end():]) or TOP_LEVEL_FORBIDDEN_RE.search(view[: m.start()])
+    if bad:
+        raise ExportError(f"导出 SQL 不能自带 {bad.group(1).upper()}，分页排序由 sqlx 按 --key 自动追加。")
+    return clean[: m.start()].rstrip(), clean[m.end():].strip()
+
+
+def build_batch_sql(head: str, where: str, key: str, last: Any) -> str:
+    cond = f"({where})"
+    if last is not None:
+        lit = str(last) if re.fullmatch(r"-?\d+", str(last)) else "'" + str(last).replace("'", "''") + "'"
+        cond += f" AND {key} > {lit}"
+    return f"{head} WHERE {cond} ORDER BY {key} LIMIT {BATCH_SIZE}"
+
+
+def select_columns(head: str) -> list[str]:
+    view = _top_level_view(head)
+    m_sel = re.match(r"^\s*SELECT\s+(?:DISTINCT\s+)?", view, re.IGNORECASE)
+    m_from = re.search(r"\bFROM\b", view, re.IGNORECASE)
+    if not m_sel or not m_from:
+        return []
+    seg_view = view[m_sel.end():m_from.start()]
+    seg = head[m_sel.end():m_from.start()]
+    cols: list[str] = []
+    start = 0
+    for i, ch in enumerate(seg_view + ","):
+        if ch == ",":
+            item = seg[start:i].strip()
+            start = i + 1
+            if not item:
+                continue
+            m_alias = re.search(r"(?:\bAS\s+|\s)`?([\w\u4e00-\u9fff]+)`?\s*$", item, re.IGNORECASE)
+            name = m_alias.group(1) if m_alias and not re.fullmatch(r"[\w.`]+", item) else item.split(".")[-1]
+            cols.append(name.strip("`"))
+    return cols
+
+
+def safe_filename(name: str, ext: str = "xlsx") -> str:
+    base = FILENAME_BAD_RE.sub("_", (name or "").strip()).strip("._") or "export"
+    clean_ext = "csv" if ext == "csv" else "xlsx"
+    return f"{base[:60]}-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}.{clean_ext}"
+
+
+def write_xlsx(path: Path, columns: list[str], rows: list[dict[str, Any]]) -> None:
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font
+    except ImportError as exc:
+        raise ExportError("导出 xlsx 需要安装 openpyxl（`pip install openpyxl`），或改用 `--format csv`。") from exc
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "data"
+    ws.append(columns)
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    ws.freeze_panes = "A2"
+    for r in rows:
+        ws.append(["" if r.get(c) is None else r.get(c) for c in columns])
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            v = cell.value
+            if isinstance(v, (int, float)) and len(str(int(v))) >= 11:
+                cell.value = str(int(v))
+            if isinstance(cell.value, str) and re.fullmatch(r"\d{11,}[Xx]?", cell.value):
+                cell.number_format = "@"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(path)
+
+
+def write_csv(path: Path, columns: list[str], rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({c: ("" if r.get(c) is None else r.get(c)) for c in columns})
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="只读批量导出为 Excel 或 CSV")
+    ap.add_argument("--env", required=True)
+    ap.add_argument("--schema", required=True)
+    ap.add_argument("--sql", required=True, help="带 WHERE 的单条 SELECT，不含 ORDER BY/LIMIT/GROUP BY")
+    ap.add_argument("--key", required=True, help="游标列（唯一、有索引，且在结果列中），如 id 或 t.id")
+    ap.add_argument("--name", required=True, help="导出文件名（不含扩展名）")
+    ap.add_argument("--max-rows", type=int, default=DEFAULT_MAX_ROWS)
+    ap.add_argument("--format", choices=["xlsx", "csv"], default="xlsx")
+    args = ap.parse_args(argv)
+
+    cfg = sqlq.load_config()
+
+    def log(sql: str, status: str, reason: str = "", rows: int = 0, ms: int = 0, tripped: bool = False) -> None:
+        sqlq.write_audit_log({
+            "time": dt.datetime.now().isoformat(timespec="seconds"),
+            "tool": "sqlx",
+            "env": args.env,
+            "schema": args.schema,
+            "sql": sql,
+            "estimated_rows": rows,
+            "duration_ms": ms,
+            "status": status,
+            "reason": reason,
+            "circuit_tripped": tripped,
+        })
+
+    def fail(reason: str) -> int:
+        log(args.sql, "rejected", reason)
+        print(reason, file=sys.stderr)
+        return 1
+
+    if cfg.get("sql_disabled", True) is True:
+        return fail("管理员已关闭查库功能，不要重试导出。")
+    allowed = {str(s).strip() for s in (cfg.get("sql_allowed_schemas") or []) if str(s).strip()}
+    if args.schema not in allowed:
+        return fail(f"禁止查询库 `{args.schema}`，仅允许：{', '.join(sorted(allowed))}。")
+    instance_spec = (cfg.get("sql_instances") or {}).get(args.env)
+    if not instance_spec:
+        return fail(f"环境 `{args.env}` 未配置数据库实例。")
+    if not KEY_RE.match(args.key):
+        return fail("--key 只能是列名或 别名.列名。")
+
+    max_rows = max(1, min(int(args.max_rows or DEFAULT_MAX_ROWS), HARD_MAX_ROWS))
+    try:
+        head, where = split_base_sql(args.sql)
+        sqlq.validate_and_rewrite_sql(
+            build_batch_sql(head, where, args.key, None),
+            allowed_schema=args.schema,
+        )
+    except (ExportError, sqlq.SqlValidationError) as exc:
+        return fail(str(exc))
+
+    key_col = args.key.split(".")[-1]
+    export_dir = Path(os.environ.get("QABOT_EXPORT_DIR") or (sqlq.RUNTIME_DIR / "exports" / "manual"))
+    out_path = export_dir / safe_filename(args.name, ext=args.format)
+
+    rows: list[dict[str, Any]] = []
+    columns: list[str] = []
+    last: Any = None
+    batches = 0
+    stop_reason = ""
+    counted = False
+
+    while len(rows) < max_rows:
+        batch_sql = build_batch_sql(head, where, args.key, last)
+        safe_sql, _ = sqlq.validate_and_rewrite_sql(batch_sql, allowed_schema=args.schema)
+        sqlq.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        with sqlq.LOCK_PATH.open("w", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            state = sqlq.load_state()
+            now_ts = time.time()
+            if float((state.get("circuit_open_until") or {}).get(args.env, 0) or 0) > now_ts:
+                stop_reason = "查库处于慢查询熔断保护期"
+                break
+            recent, env_rate_max, env_min_gap = sqlq.get_env_rate_bucket(state, args.env, now_ts)
+            if not counted:
+                if len(recent) >= env_rate_max:
+                    stop_reason = f"5 分钟 `{args.env}` 查库额度已用完"
+                    break
+                recent.append(now_ts)
+                if args.env == "prod":
+                    state["recent_timestamps"] = recent
+                else:
+                    state.setdefault("recent_timestamps_by_env", {})[args.env] = recent
+                sqlq.save_state(state)
+                counted = True
+            elif recent and now_ts - recent[-1] < env_min_gap:
+                time.sleep(env_min_gap - (now_ts - recent[-1]))
+            if batches:
+                time.sleep(env_min_gap)
+
+            try:
+                explain = sqlq.run_db_query(instance_spec, args.schema, f"EXPLAIN {safe_sql}")
+            except subprocess.TimeoutExpired:
+                state.setdefault("circuit_open_until", {})[args.env] = time.time() + sqlq.CIRCUIT_BREAK_SEC
+                sqlq.save_state(state)
+                log(safe_sql, "rejected", "explain_timeout", tripped=True)
+                stop_reason = "EXPLAIN 预检超时，已触发熔断"
+                break
+            except Exception as exc:
+                log(safe_sql, "rejected", f"EXPLAIN 预检失败：{exc}")
+                stop_reason = f"EXPLAIN 预检失败：{str(exc)[:200]}"
+                break
+
+            explain_rows = explain.get("data") or []
+            est, reject = sqlq.estimate_explain_rows(
+                explain_rows if isinstance(explain_rows, list) else [],
+                max_total_rows=EXPORT_MAX_TOTAL_ROWS,
+            )
+            reject = reject or ""
+            if reject:
+                log(safe_sql, "rejected", reject, rows=est)
+                stop_reason = f"EXPLAIN 拒绝：{reject}"
+                break
+
+            t0 = time.monotonic()
+            try:
+                payload = sqlq.run_db_query(instance_spec, args.schema, safe_sql)
+            except Exception as exc:
+                ms = int((time.monotonic() - t0) * 1000)
+                tripped = isinstance(exc, subprocess.TimeoutExpired) or ms > sqlq.SLOW_THRESHOLD_SEC * 1000
+                if tripped:
+                    state.setdefault("circuit_open_until", {})[args.env] = time.time() + sqlq.CIRCUIT_BREAK_SEC
+                    sqlq.save_state(state)
+                log(safe_sql, "rejected", f"查询失败：{exc}", rows=est, ms=ms, tripped=tripped)
+                stop_reason = f"第 {batches + 1} 批查询失败：{str(exc)[:200]}"
+                break
+            ms = int((time.monotonic() - t0) * 1000)
+            tripped = ms > sqlq.SLOW_THRESHOLD_SEC * 1000
+            if tripped:
+                state.setdefault("circuit_open_until", {})[args.env] = time.time() + sqlq.CIRCUIT_BREAK_SEC
+                sqlq.save_state(state)
+            log(safe_sql, "ok", "slow_circuit_tripped" if tripped else "", rows=est, ms=ms, tripped=tripped)
+
+        data = payload.get("data") or []
+        batches += 1
+        if data and not columns:
+            columns = list(data[0].keys())
+            ordered = select_columns(head)
+            if ordered and set(ordered) == set(columns):
+                columns = ordered
+            if key_col not in columns:
+                return fail(f"结果列中没有游标列 `{key_col}`，请把 {args.key} 放进 SELECT 列。")
+        rows.extend(data[: max_rows - len(rows)])
+        if len(data) < BATCH_SIZE:
+            break
+        last = data[-1].get(key_col)
+        if tripped:
+            stop_reason = f"第 {batches} 批耗时 {ms}ms 触发慢查询熔断，已停止"
+            break
+    else:
+        stop_reason = f"已达本次导出上限 {max_rows} 行"
+
+    if not rows:
+        print(json.dumps({"ok": False, "rows": 0, "stopped_reason": stop_reason or "查询结果为空，未生成文件"}, ensure_ascii=False))
+        return 0 if not stop_reason else 1
+
+    try:
+        if args.format == "csv":
+            write_csv(out_path, columns, rows)
+        else:
+            write_xlsx(out_path, columns, rows)
+    except ExportError as exc:
+        return fail(str(exc))
+
+    print(json.dumps({
+        "ok": True,
+        "file": out_path.name,
+        "rows": len(rows),
+        "columns": columns,
+        "batches": batches,
+        "complete": not stop_reason,
+        "stopped_reason": stop_reason,
+        "last_key": rows[-1].get(key_col),
+        "preview": rows[:5],
+        "note": "文件会在你回复后由桥接层自动作为附件发到当前会话；回复里写明文件名、行数与口径即可。",
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

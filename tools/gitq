@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""gitq: 仅针对 bot-workspace/repos 下只读副本的受限 Git 查询包装工具。"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+BOT_ROOT = Path(os.environ.get("QABOT_ROOT") or Path(__file__).resolve().parent.parent).resolve()
+REPOS_DIR = (BOT_ROOT / "bot-workspace" / "repos").resolve()
+
+REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+ALLOWED_SUBCOMMANDS = {
+    "log",
+    "show",
+    "diff",
+    "blame",
+    "status",
+    "grep",
+    "ls-files",
+    "ls-tree",
+    "rev-parse",
+    "rev-list",
+    "merge-base",
+    "describe",
+    "shortlog",
+    "cat-file",
+    "reflog",
+    "branch",
+    "tag",
+    "for-each-ref",
+    "name-rev",
+    "whatchanged",
+    "remote",
+}
+
+FORBIDDEN_ANY_EXACT = {
+    "--no-index",
+    "--output",
+    "-o",
+    "-O",
+    "--exec",
+    "--upload-pack",
+    "--ext-diff",
+    "--textconv",
+    "--open-files-in-pager",
+    "--contents",
+    "--file",
+    "--exclude-from",
+    "-c",
+    "--config-env",
+    "--git-dir",
+    "--work-tree",
+    "--paginate",
+    "-p",
+}
+
+FORBIDDEN_ANY_PREFIXES = (
+    "--output=",
+    "-O",
+    "--open-files-in-pager=",
+    "--contents=",
+    "--file=",
+    "--exclude-from=",
+    "--exec=",
+    "--upload-pack=",
+    "--config-env=",
+    "--git-dir=",
+    "--work-tree=",
+)
+
+BRANCH_FORBIDDEN_FLAGS = {
+    "-d",
+    "-D",
+    "-m",
+    "-M",
+    "-c",
+    "-C",
+    "-f",
+    "-u",
+    "--delete",
+    "--move",
+    "--copy",
+    "--force",
+    "--set-upstream-to",
+    "--unset-upstream",
+    "--edit-description",
+    "--create-reflog",
+}
+
+BRANCH_VALUE_FLAGS = {
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+    "--sort",
+    "--format",
+    "--abbrev",
+    "--color",
+    "--column",
+    "--ignore-case",
+}
+
+TAG_FORBIDDEN_FLAGS = {
+    "-d",
+    "-f",
+    "-a",
+    "-s",
+    "-u",
+    "-m",
+    "-F",
+    "--delete",
+    "--force",
+    "--annotate",
+    "--sign",
+    "--local-user",
+    "--file",
+    "--message",
+}
+
+TAG_QUERY_PREFIXES = (
+    "-l",
+    "--list",
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+    "-n",
+    "--sort",
+    "--format",
+)
+
+REMOTE_FORBIDDEN_VERBS = {
+    "add",
+    "remove",
+    "rm",
+    "rename",
+    "set-head",
+    "set-branches",
+    "set-url",
+    "prune",
+    "update",
+}
+
+REFLOG_FORBIDDEN_VERBS = {"expire", "delete"}
+
+TIMEOUT_SEC = 120
+MAX_OUTPUT_BYTES = 200 * 1024
+
+
+class GitQueryError(ValueError):
+    """gitq 参数校验失败。"""
+
+
+def validate_git_args(repo: str, subcommand: str, args: list[str]) -> Path:
+    if not REPO_NAME_RE.match(repo) or repo in (".", ".."):
+        raise GitQueryError(f"非法仓库名 `{repo}`，仅允许字母、数字和 . _ - 。")
+
+    repo_path = (REPOS_DIR / repo).resolve()
+    try:
+        repo_path.relative_to(REPOS_DIR)
+    except ValueError as exc:
+        raise GitQueryError("禁止访问 repos 目录之外的路径。") from exc
+
+    if not repo_path.is_dir() or not (repo_path / ".git").exists():
+        raise GitQueryError(f"仓库副本 `{repo}` 不存在，请先运行同步或确认仓库名。")
+
+    if subcommand not in ALLOWED_SUBCOMMANDS:
+        raise GitQueryError(f"禁止执行 git 子命令 `{subcommand}`，gitq 仅支持只读查询命令。")
+
+    for arg in args:
+        if arg in FORBIDDEN_ANY_EXACT or any(arg.startswith(p) for p in FORBIDDEN_ANY_PREFIXES):
+            raise GitQueryError(
+                f"禁止传入参数 `{arg}`（安全限制）。请改用标准只读查询参数，不要换写法绕过。"
+            )
+        if arg == "-C" or arg.startswith("-C") or (arg.startswith("-c") and len(arg) > 2):
+            raise GitQueryError(f"禁止传入参数 `{arg}`。")
+
+    if subcommand == "branch":
+        expect_val = False
+        for arg in args:
+            if expect_val:
+                expect_val = False
+                continue
+            if arg in BRANCH_FORBIDDEN_FLAGS or any(
+                arg.startswith(f"{f}=") for f in BRANCH_FORBIDDEN_FLAGS if f.startswith("--")
+            ):
+                raise GitQueryError(f"`git branch` 禁止携带修改参数 `{arg}`。")
+            if arg in BRANCH_VALUE_FLAGS:
+                expect_val = True
+                continue
+            if any(arg.startswith(f"{f}=") for f in BRANCH_VALUE_FLAGS):
+                continue
+            if arg.startswith("-"):
+                if arg in (
+                    "-a",
+                    "-r",
+                    "-v",
+                    "-vv",
+                    "-l",
+                    "--all",
+                    "--remotes",
+                    "--list",
+                    "--verbose",
+                    "--no-color",
+                    "--no-abbrev",
+                    "--show-current",
+                ):
+                    continue
+                raise GitQueryError(f"`git branch` 不支持参数 `{arg}`。")
+            else:
+                raise GitQueryError("`git branch` 仅允许列出分支（可搭配 --contains 等只读过滤参数），禁止创建分支。")
+
+    elif subcommand == "tag":
+        for arg in args:
+            if arg in TAG_FORBIDDEN_FLAGS or any(
+                arg.startswith(f"{f}=") for f in TAG_FORBIDDEN_FLAGS if f.startswith("--")
+            ):
+                raise GitQueryError(f"`git tag` 禁止携带修改参数 `{arg}`。")
+        if args and not any(
+            arg == p
+            or arg.startswith(f"{p}=")
+            or (p.startswith("-") and not p.startswith("--") and arg.startswith(p))
+            for arg in args
+            for p in TAG_QUERY_PREFIXES
+        ):
+            raise GitQueryError("`git tag` 带参数时必须使用 `-l` / `--list` / `--contains` 等列出参数。")
+
+    elif subcommand == "remote":
+        for arg in args:
+            if not arg.startswith("-") and arg in REMOTE_FORBIDDEN_VERBS:
+                raise GitQueryError(f"`git remote` 禁止子操作 `{arg}`，仅允许只读查看。")
+
+    elif subcommand == "reflog":
+        for arg in args:
+            if not arg.startswith("-") and arg in REFLOG_FORBIDDEN_VERBS:
+                raise GitQueryError(f"`git reflog` 禁止子操作 `{arg}`。")
+
+    return repo_path
+
+
+def truncate_bytes(text: str) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= MAX_OUTPUT_BYTES:
+        return text
+    clipped = raw[:MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore")
+    return f"{clipped}\n\n[输出超过 200KB 已截断]"
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if len(raw_args) < 2:
+        print("用法: gitq <仓库名> <git只读子命令> [参数...]", file=sys.stderr)
+        return 2
+
+    repo, subcommand, *rest = raw_args
+    try:
+        repo_path = validate_git_args(repo, subcommand, rest)
+    except GitQueryError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", ""),
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+        "GIT_PAGER": "cat",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+    }
+
+    cmd = ["git", "--no-pager", "-C", str(repo_path), subcommand, *rest]
+    try:
+        res = subprocess.run(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"gitq 执行超时（>{TIMEOUT_SEC}s）", file=sys.stderr)
+        return 124
+
+    if res.stdout:
+        print(truncate_bytes(res.stdout), end="")
+    if res.stderr:
+        print(truncate_bytes(res.stderr), file=sys.stderr, end="")
+    return res.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

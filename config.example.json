@@ -1,0 +1,112 @@
+{
+  "bot_name": "QABot",
+  "trigger_allowlist": {},
+  "im": {
+    "adapter": "dingtalk_dws",
+    "dws_bin": "dws",
+    "default_profile": "",
+    "group_profiles": {},
+    "direct_user_profiles": {},
+    "dws_readonly_docs_enabled": false,
+    "webhook": {
+      "listen_host": "127.0.0.1",
+      "listen_port": 8765,
+      "reply_url": "",
+      "bearer_token_env": "WEBHOOK_BEARER_TOKEN"
+    }
+  },
+  "llm_backend": "direct",
+  "llm_backends": {
+    "direct": {},
+    "proxy": {
+      "base_url": "http://127.0.0.1:8080",
+      "model_map": {}
+    }
+  },
+  "models": {
+    "classifier": [
+      "claude-haiku-4-5-20251001"
+    ],
+    "vision": [
+      "claude-sonnet-4-20250514"
+    ],
+    "execute": [
+      "claude-sonnet-4-20250514"
+    ],
+    "verifier": [
+      "claude-sonnet-4-20250514"
+    ]
+  },
+  "model": "claude-sonnet-4-20250514",
+  "effort": "high",
+  "max_thinking_tokens": 4096,
+  "max_turns": 24,
+  "verifier_enabled": false,
+  "verifier_effort": "high",
+  "verifier_max_thinking_tokens": 2048,
+  "verifier_max_turns": 12,
+  "verifier_timeout_sec": 180,
+  "verifier_min_steps": 6,
+  "ack_reply_text": "收到，正在排查中，请稍候...",
+  "allowed_groups": {},
+  "allowed_senders": {},
+  "direct_chat_mode": "off",
+  "allowed_direct_users": {},
+  "direct_require_trigger": true,
+  "direct_no_trigger_users": {},
+  "direct_filter_personal": true,
+  "direct_classifier_timeout_sec": 30,
+  "direct_human_takeover_cooldown_sec": 600,
+  "direct_debounce_sec": 5,
+  "direct_serialize_per_chat": true,
+  "direct_clarify_enabled": true,
+  "fast_track_enabled": true,
+  "post_actions_async": true,
+  "post_actions": {},
+  "multi_turn_enabled": true,
+  "recent_messages_limit": 10,
+  "session_ttl_sec": 1800,
+  "session_max_continues": 5,
+  "rate_limit_per_hour": 30,
+  "question_timeout_sec": 600,
+  "max_workers": 3,
+  "sql_disabled": true,
+  "sql_instances": {
+    "prod": {
+      "driver": "mysql-login-path",
+      "login_path": "readonly-prod"
+    },
+    "custom_example": {
+      "driver": "command",
+      "command": [
+        "my-dms-cli",
+        "--instance",
+        "{instance}",
+        "--schema",
+        "{schema}",
+        "--sql",
+        "{sql}"
+      ],
+      "instance": "prod-ro"
+    }
+  },
+  "sql_allowed_schemas": [
+    "app_db"
+  ],
+  "source_repos_root": "",
+  "repos": [],
+  "extra_branch_patterns": [
+    "release/*",
+    "test/*"
+  ],
+  "repo_auto_sync_interval_min": 60,
+  "kb_source": "",
+  "domain_dir": "",
+  "readonly_cli": {
+    "allow_commands": [],
+    "deny_commands": [],
+    "deny_paths": [],
+    "passthrough_env": []
+  },
+  "alert_watches": []
+}

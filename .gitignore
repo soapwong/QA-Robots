@@ -1,0 +1,15 @@
+.env
+config.json
+runtime/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.DS_Store
+bot-workspace/repos/*
+!bot-workspace/repos/.gitkeep
+bot-workspace/kb/*
+!bot-workspace/kb/.gitkeep
+bot-workspace/skills/*
+!bot-workspace/skills/.gitkeep
+bot-workspace/CLAUDE.md

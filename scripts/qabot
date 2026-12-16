@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BOT_ROOT="${QABOT_ROOT:-$REPO_ROOT}"
+RUNTIME_DIR="$BOT_ROOT/runtime"
+PID_FILE="$RUNTIME_DIR/bridge.pid"
+LOG_FILE="$RUNTIME_DIR/logs/bridge.log"
+PAUSE_FILE="$RUNTIME_DIR/auto-reply-paused.json"
+RELOAD_FILE="$RUNTIME_DIR/reload-request.json"
+
+mkdir -p "$RUNTIME_DIR/logs"
+
+is_auto_reply_paused() {
+  python3 - "$PAUSE_FILE" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.exists():
+    sys.exit(1)
+try:
+    data = json.loads(p.read_text(encoding="utf-8"))
+    paused = bool(data.get("paused", True)) if isinstance(data, dict) else True
+except Exception:
+    paused = True
+sys.exit(0 if paused else 1)
+PY
+}
+
+write_pause_file() {
+  local reason="${1:-}"
+  python3 - "$PAUSE_FILE" "$reason" <<'PY'
+import json, os, sys, time
+from pathlib import Path
+p = Path(sys.argv[1])
+p.parent.mkdir(parents=True, exist_ok=True)
+payload = {"paused": True, "updated_at": int(time.time() * 1000), "reason": sys.argv[2].strip()}
+tmp = p.with_name(f"{p.name}.tmp-{os.getpid()}")
+tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+os.replace(tmp, p)
+PY
+}
+
+is_running() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+BRIDGE_SCRIPT="$BOT_ROOT/bridge/bridge.py"
+[[ -f "$BRIDGE_SCRIPT" ]] || BRIDGE_SCRIPT="$REPO_ROOT/bridge/bridge.py"
+GEN_SCRIPT="$BOT_ROOT/tools/gen_settings.py"
+[[ -f "$GEN_SCRIPT" ]] || GEN_SCRIPT="$REPO_ROOT/tools/gen_settings.py"
+SYNC_SCRIPT="$BOT_ROOT/tools/sync_repos.py"
+[[ -f "$SYNC_SCRIPT" ]] || SYNC_SCRIPT="$REPO_ROOT/tools/sync_repos.py"
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  gen-settings)
+    exec env QABOT_ROOT="$BOT_ROOT" python3 "$GEN_SCRIPT" "$@"
+    ;;
+  sync)
+    exec env QABOT_ROOT="$BOT_ROOT" python3 "$SYNC_SCRIPT" "$@"
+    ;;
+  doctor)
+    exec env QABOT_ROOT="$BOT_ROOT" python3 "$BRIDGE_SCRIPT" --doctor "$@"
+    ;;
+  ask)
+    if [[ $# -lt 1 ]]; then
+      echo "用法: $0 ask \"<问题>\"" >&2
+      exit 2
+    fi
+    exec env QABOT_ROOT="$BOT_ROOT" python3 "$BRIDGE_SCRIPT" --ask "$*"
+    ;;
+  start|start-paused)
+    start_paused=false
+    [[ "$cmd" == "start-paused" ]] && start_paused=true
+    for arg in "$@"; do
+      if [[ "$arg" == "--paused" ]]; then
+        start_paused=true
+      else
+        echo "未知参数: $arg (支持 --paused)" >&2
+        exit 2
+      fi
+    done
+    [[ "$start_paused" == "true" ]] && write_pause_file ""
+    if is_running; then
+      echo "QABot 服务已在运行中 (PID $(cat "$PID_FILE"))"
+      exit 0
+    fi
+    if [[ ! -f "$RUNTIME_DIR/qabot/claude-config/settings.qabot.json" ]]; then
+      env QABOT_ROOT="$BOT_ROOT" python3 "$GEN_SCRIPT"
+    fi
+    nohup env QABOT_ROOT="$BOT_ROOT" python3 -u "$BRIDGE_SCRIPT" >>"$LOG_FILE" 2>&1 < /dev/null &
+    echo $! > "$PID_FILE"
+    sleep 1
+    if is_running; then
+      echo "QABot 服务已启动 (PID $(cat "$PID_FILE"))，日志：$LOG_FILE"
+    else
+      echo "QABot 服务启动失败，请查看日志：$LOG_FILE" >&2
+      tail -n 30 "$LOG_FILE" >&2 || true
+      exit 1
+    fi
+    ;;
+  pause)
+    write_pause_file "${*:-}"
+    echo "已暂停自动回复（即时生效）"
+    ;;
+  resume)
+    rm -f "$PAUSE_FILE"
+    echo "已恢复自动回复（即时生效）"
+    ;;
+  clear-cooldown)
+    exec env QABOT_ROOT="$BOT_ROOT" python3 "$BRIDGE_SCRIPT" --clear-cooldown "$@"
+    ;;
+  models)
+    sub="${1:-list}"
+    if [[ "$sub" == "list" || "$sub" == "--json" ]]; then
+      if [[ "$sub" == "--json" ]]; then
+        exec env QABOT_ROOT="$BOT_ROOT" python3 "$BRIDGE_SCRIPT" --models --json-output
+      fi
+      exec env QABOT_ROOT="$BOT_ROOT" python3 "$BRIDGE_SCRIPT" --models
+    elif [[ "$sub" == "set" ]]; then
+      shift
+      env QABOT_ROOT="$BOT_ROOT" python3 "$BRIDGE_SCRIPT" --set-model "$@"
+      env QABOT_ROOT="$BOT_ROOT" python3 "$GEN_SCRIPT" >/dev/null
+    else
+      echo "用法: $0 models [list|--json|set <classifier|vision|execute|verifier> <model1> ...]" >&2
+      exit 2
+    fi
+    ;;
+  stop)
+    if ! is_running; then
+      rm -f "$PID_FILE"
+      echo "QABot 服务未运行"
+      exit 0
+    fi
+    pid="$(cat "$PID_FILE")"
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        rm -f "$PID_FILE"
+        echo "QABot 服务已停止"
+        exit 0
+      fi
+      sleep 0.5
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+    rm -f "$PID_FILE"
+    echo "QABot 服务已强制停止"
+    ;;
+  reload)
+    reload_reason="${*:-配置已更新，请求平滑重启}"
+    if ! is_running; then
+      exec "$0" start
+    fi
+    pid="$(cat "$PID_FILE")"
+    python3 - "$RELOAD_FILE" "$reload_reason" <<'PY'
+import json, os, sys, time
+from pathlib import Path
+p = Path(sys.argv[1])
+p.parent.mkdir(parents=True, exist_ok=True)
+tmp = p.with_name(f"{p.name}.tmp-{os.getpid()}")
+tmp.write_text(json.dumps({"requested_at": int(time.time() * 1000), "reason": sys.argv[2].strip()[:200], "mode": "graceful"}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+os.replace(tmp, p)
+PY
+    kill -USR1 "$pid" 2>/dev/null || true
+    echo "已向 QABot (PID $pid) 发送平滑重启信号"
+    ;;
+  status)
+    if is_running; then
+      paused_note=""
+      is_auto_reply_paused && paused_note=" [自动回复已暂停]"
+      echo "QABot 服务运行中 (PID $(cat "$PID_FILE"))$paused_note"
+    else
+      echo "QABot 服务未运行"
+    fi
+    ;;
+  *)
+    cat <<EOF
+用法: $0 <命令>
+  gen-settings    生成只读沙箱权限文件 settings.qabot.json
+  sync            同步配置中的只读 Git 仓库副本
+  doctor          检查配置一致性与权限状态
+  ask "<问题>"    本地单次提问测试（不发送 IM 消息）
+  start [--paused] 启动 IM 监听与后台巡检服务
+  pause / resume  热暂停或恢复自动回复
+  reload          平滑重启服务
+  stop / status   停止或查看服务状态
+  clear-cooldown  解除单聊真人接管冷却
+  models          查看或修改各阶段模型
+EOF
+    ;;
+esac

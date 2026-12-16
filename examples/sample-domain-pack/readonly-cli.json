@@ -1,0 +1,21 @@
+{
+  "readonly_cli": {
+    "allow_commands": [
+      "kubectl get",
+      "kubectl describe",
+      "gh issue view",
+      "gh pr view"
+    ],
+    "deny_commands": [
+      "kubectl apply",
+      "kubectl delete",
+      "kubectl exec"
+    ],
+    "deny_paths": [
+      "~/.kube/**"
+    ],
+    "passthrough_env": [
+      "KUBECONFIG"
+    ]
+  }
+}

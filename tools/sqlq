@@ -1,0 +1,763 @@
+#!/usr/bin/env python3
+"""sqlq: 可插拔只读 SQL 查询守护工具（词法白名单 + EXPLAIN 预检 + 串行锁 + 限流 + 慢查询熔断）。"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+BOT_ROOT = Path(os.environ.get("QABOT_ROOT") or Path(__file__).resolve().parent.parent).resolve()
+if str(BOT_ROOT) not in sys.path:
+    sys.path.insert(0, str(BOT_ROOT))
+
+from tools.sql_drivers import LOGIN_PATH_PREFIX, execute_readonly_sql, resolve_instance_spec  # noqa: E402
+
+CONFIG_PATH = BOT_ROOT / "config.json"
+RUNTIME_DIR = BOT_ROOT / "runtime"
+LOCK_PATH = RUNTIME_DIR / "sql.lock"
+STATE_PATH = RUNTIME_DIR / "sql-state.json"
+LOGS_DIR = RUNTIME_DIR / "logs"
+
+DEFAULT_LIMIT = 200
+MAX_LIMIT = 500
+MAX_IN_ITEMS = 100
+EXPLAIN_MAX_SINGLE_SCAN_ROWS = 10_000
+EXPLAIN_MAX_TOTAL_ROWS = 100_000
+MIN_INTERVAL_SEC = 2.0
+TEST_MIN_INTERVAL_SEC = 0.2
+RATE_WINDOW_SEC = 300
+RATE_MAX_QUERIES = 20
+TEST_RATE_MAX_QUERIES = 60
+DEFAULT_TASK_MAX_CALLS = 12
+DEFAULT_TASK_MAX_REJECTS = 4
+TASK_USAGE_TTL_SEC = 3600
+SLOW_THRESHOLD_SEC = 8.0
+QUERY_TIMEOUT_SEC = 60
+CIRCUIT_BREAK_SEC = 600
+MAX_OUTPUT_BYTES = 200 * 1024
+
+ALLOWED_LEADING = ("SELECT", "SHOW", "EXPLAIN", "DESC", "DESCRIBE")
+
+FORBIDDEN_KEYWORDS_RE = re.compile(
+    r"\b(?:"
+    r"INSERT|UPDATE|DELETE|REPLACE|ALTER|DROP|CREATE|TRUNCATE|RENAME|"
+    r"GRANT|REVOKE|SET|CALL|LOCK|UNLOCK|HANDLER|PREPARE|EXECUTE|DEALLOCATE|"
+    r"LOAD_FILE|SLEEP|BENCHMARK|KILL|SHUTDOWN|RESET|FLUSH|PURGE|MERGE|"
+    r"INTO\s+OUTFILE|INTO\s+DUMPFILE"
+    r")\b",
+    re.IGNORECASE,
+)
+
+FORBIDDEN_SCHEMAS_RE = re.compile(
+    r"\b(?:information_schema|performance_schema|mysql|sys)\b",
+    re.IGNORECASE,
+)
+
+ALLOWED_SHOW_RE = re.compile(
+    r"^\s*SHOW\s+(?:"
+    r"(?:FULL\s+)?TABLES(?:\s+LIKE\s+'')?"
+    r"|(?:INDEX|INDEXES|KEYS)\s+FROM\s+[A-Za-z0-9_`.]+"
+    r"|CREATE\s+TABLE\s+[A-Za-z0-9_`.]+"
+    r"|(?:FULL\s+)?COLUMNS\s+FROM\s+[A-Za-z0-9_`.]+"
+    r"|TABLE\s+STATUS\s+LIKE\s+''"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+CROSS_DB_TABLE_RE = re.compile(
+    r"\b(?:FROM|JOIN|TABLE)\s+`?([A-Za-z0-9_]+)`?\s*\.\s*`?[A-Za-z0-9_*]+`?",
+    re.IGNORECASE,
+)
+FROM_CLAUSE_END_RE = re.compile(
+    r"^(?:WHERE|GROUP|HAVING|ORDER|LIMIT|UNION|INTO|FOR|LOCK|WINDOW|PROCEDURE)\b",
+    re.IGNORECASE,
+)
+FROM_JOIN_SPLIT_RE = re.compile(
+    r"\b(?:(?:LEFT|RIGHT|INNER|OUTER|CROSS|STRAIGHT_JOIN|NATURAL)\s+)*JOIN\b",
+    re.IGNORECASE,
+)
+TABLE_QUALIFIER_RE = re.compile(r"^\s*`?([A-Za-z0-9_]+)`?\s*\.\s*`?[A-Za-z0-9_*]+`?")
+DESC_QUALIFIER_RE = re.compile(
+    r"^\s*(?:DESC|DESCRIBE)\s+`?([A-Za-z0-9_]+)`?\s*\.\s*`?[A-Za-z0-9_]+`?",
+    re.IGNORECASE,
+)
+
+LIMIT_TAIL_RE = re.compile(
+    r"\bLIMIT\s+(\d+)(?:\s*,\s*(\d+)|\s+OFFSET\s+\d+)?\s*$",
+    re.IGNORECASE,
+)
+LIMIT_ANY_RE = re.compile(
+    r"\bLIMIT\s+(\d+)(?:\s*,\s*(\d+))?",
+    re.IGNORECASE,
+)
+IN_KEYWORD_RE = re.compile(r"\bIN\s*\(", re.IGNORECASE)
+
+
+class SqlValidationError(ValueError):
+    """SQL 安全校验失败。"""
+
+
+def load_config() -> dict[str, Any]:
+    if not CONFIG_PATH.exists():
+        return {}
+    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def _scan_and_scrub_sql(sql: str) -> tuple[str, str | None]:
+    """单遍词法扫描：检查未闭合引号、引号外注释/分号，并将真实字符串字面量替换为 ''（反引号标识符保留）。"""
+    i = 0
+    n = len(sql)
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    in_backtick = False
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if in_single:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'" and nxt == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+                out.append("''")
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"' and nxt == '"':
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                out.append("''")
+            i += 1
+            continue
+        if in_backtick:
+            out.append(ch)
+            if ch == "`" and nxt == "`":
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == "`":
+                in_backtick = False
+            i += 1
+            continue
+
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "`":
+            in_backtick = True
+            out.append(ch)
+        elif ch == ";":
+            return "", "禁止多语句或分号（;），每次仅允许执行一条 SQL。"
+        elif ch == "#":
+            return "", "禁止在 SQL 中使用 # 注释。"
+        elif ch == "-" and nxt == "-":
+            return "", "禁止在 SQL 中使用 -- 注释。"
+        elif ch == "/" and nxt == "*":
+            return "", "禁止在 SQL 中使用 /* */ 注释。"
+        else:
+            out.append(ch)
+        i += 1
+
+    if in_single or in_double or in_backtick:
+        return "", "SQL 中存在未闭合的引号或反引号。"
+    return "".join(out), None
+
+
+def strip_string_literals(sql: str) -> str:
+    scrubbed, err = _scan_and_scrub_sql(sql)
+    if err:
+        raise SqlValidationError(err)
+    return scrubbed
+
+
+def _extract_from_clause_dbs(scrubbed: str) -> list[str]:
+    """从已剥离字符串字面量的 SQL 中提取所有 FROM 子句（含隐式逗号 JOIN）涉及的显式库名。"""
+    dbs: list[str] = []
+    n = len(scrubbed)
+    for m in re.finditer(r"\bFROM\b", scrubbed, re.IGNORECASE):
+        pos = m.end()
+        depth = 0
+        in_bt = False
+        top_chars: list[str] = []
+        while pos < n:
+            ch = scrubbed[pos]
+            if in_bt:
+                if ch == "`" and pos + 1 < n and scrubbed[pos + 1] == "`":
+                    if depth == 0:
+                        top_chars.append("``")
+                    pos += 2
+                    continue
+                if ch == "`":
+                    in_bt = False
+                if depth == 0:
+                    top_chars.append(ch)
+                pos += 1
+                continue
+            if ch == "`":
+                in_bt = True
+                if depth == 0:
+                    top_chars.append(ch)
+                pos += 1
+                continue
+            if ch == "(":
+                depth += 1
+                top_chars.append(" ")
+                pos += 1
+                continue
+            if ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+                top_chars.append(" ")
+                pos += 1
+                continue
+            if depth == 0:
+                prev_ch = scrubbed[pos - 1] if pos > 0 else " "
+                if not (prev_ch.isalnum() or prev_ch == "_") and FROM_CLAUSE_END_RE.match(scrubbed[pos:]):
+                    break
+                top_chars.append(ch)
+            pos += 1
+
+        seg = "".join(top_chars)
+        for comma_part in seg.split(","):
+            for join_part in FROM_JOIN_SPLIT_RE.split(comma_part):
+                head_item = re.split(r"\b(?:ON|USING)\b", join_part, maxsplit=1, flags=re.IGNORECASE)[0]
+                qm = TABLE_QUALIFIER_RE.match(head_item)
+                if qm:
+                    dbs.append(qm.group(1).strip())
+    return dbs
+
+
+def _check_schema_qualifier(db_name: str, allowed_schema: str) -> None:
+    if not allowed_schema:
+        raise SqlValidationError(f"禁止未指定允许库名时使用显式库前缀 `{db_name}`。")
+    if db_name.lower() != allowed_schema.lower():
+        raise SqlValidationError(f"禁止跨库查询 `{db_name}`，仅允许当前库 `{allowed_schema}`。")
+
+
+def _check_in_clause_limits(scrubbed: str) -> None:
+    for m in IN_KEYWORD_RE.finditer(scrubbed):
+        pos = m.end()
+        depth = 1
+        items = 1
+        has_token = False
+        n = len(scrubbed)
+        while pos < n and depth > 0:
+            ch = scrubbed[pos]
+            if ch == "(":
+                depth += 1
+                has_token = True
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 1:
+                items += 1
+            elif not ch.isspace():
+                has_token = True
+            pos += 1
+        if has_token and items > MAX_IN_ITEMS:
+            raise SqlValidationError(
+                f"IN 列表包含 {items} 个值，超过上限 {MAX_IN_ITEMS} 个。请拆批查询。"
+            )
+
+
+def validate_and_rewrite_sql(raw_sql: str, *, allowed_schema: str = "") -> tuple[str, str]:
+    """校验 SQL 安全性并返回 (改写后的 SQL, 顶层命令关键字)。"""
+    sql = raw_sql.strip()
+    if not sql:
+        raise SqlValidationError("SQL 不能为空。")
+
+    scrubbed, err = _scan_and_scrub_sql(sql)
+    if err:
+        raise SqlValidationError(err)
+
+    first_word_match = re.match(r"^\s*([A-Za-z]+)\b", scrubbed)
+    if not first_word_match:
+        raise SqlValidationError("无法识别 SQL 语句类型。")
+    lead = first_word_match.group(1).upper()
+    if lead not in ALLOWED_LEADING:
+        raise SqlValidationError(
+            f"仅允许 SELECT/SHOW/EXPLAIN/DESC 查询，禁止执行 {lead}。不要尝试写操作。"
+        )
+
+    if lead == "EXPLAIN" and re.match(r"^\s*EXPLAIN\s+ANALYZE\b", scrubbed, re.IGNORECASE):
+        raise SqlValidationError("禁止执行 EXPLAIN ANALYZE（会实际执行查询）。")
+
+    bad_kw = FORBIDDEN_KEYWORDS_RE.search(scrubbed)
+    if bad_kw:
+        raise SqlValidationError(
+            f"检测到禁止的关键字 `{bad_kw.group(0).upper()}`。sqlq 严格只读，不要换写法重试。"
+        )
+
+    bad_schema = FORBIDDEN_SCHEMAS_RE.search(scrubbed)
+    if bad_schema:
+        raise SqlValidationError(f"禁止查询系统库 `{bad_schema.group(0)}`。")
+
+    for cm in CROSS_DB_TABLE_RE.finditer(scrubbed):
+        _check_schema_qualifier(cm.group(1).strip(), allowed_schema)
+
+    for db_name in _extract_from_clause_dbs(scrubbed):
+        _check_schema_qualifier(db_name, allowed_schema)
+
+    if lead in ("DESC", "DESCRIBE"):
+        dm = DESC_QUALIFIER_RE.match(scrubbed)
+        if dm:
+            _check_schema_qualifier(dm.group(1).strip(), allowed_schema)
+
+    if lead == "SHOW":
+        if re.match(r"^\s*SHOW\s+TABLE\s+STATUS\b", scrubbed, re.IGNORECASE) and not re.search(
+            r"\bLIKE\s+''", scrubbed, re.IGNORECASE
+        ):
+            raise SqlValidationError("SHOW TABLE STATUS 必须带 LIKE '表名' 条件，禁止全库统计。")
+        if not ALLOWED_SHOW_RE.match(scrubbed):
+            raise SqlValidationError(
+                "SHOW 仅允许 TABLES/INDEX/CREATE TABLE/COLUMNS/TABLE STATUS LIKE 等单库元数据查询。"
+            )
+        for dot_m in re.finditer(
+            r"\b(?:FROM|TABLE)\s+`?([A-Za-z0-9_]+)`?\s*\.\s*`?[A-Za-z0-9_]+`?",
+            scrubbed,
+            re.IGNORECASE,
+        ):
+            _check_schema_qualifier(dot_m.group(1).strip(), allowed_schema)
+
+    _check_in_clause_limits(scrubbed)
+
+    if lead == "SELECT":
+        for lim in LIMIT_ANY_RE.finditer(scrubbed):
+            cnt = int(lim.group(2) or lim.group(1))
+            if cnt > MAX_LIMIT:
+                raise SqlValidationError(
+                    f"LIMIT {cnt} 超过最大限制 {MAX_LIMIT}，请缩小查询范围。"
+                )
+        if not LIMIT_TAIL_RE.search(scrubbed):
+            sql = f"{sql} LIMIT {DEFAULT_LIMIT}"
+
+    return sql, lead
+
+
+def estimate_explain_rows(
+    explain_rows: list[dict[str, Any]],
+    *,
+    max_total_rows: int = EXPLAIN_MAX_TOTAL_ROWS,
+) -> tuple[int, str | None]:
+    """根据 EXPLAIN 返回行计算预计扫描行数；若触发单表全扫风险则返回拒绝原因。"""
+    if not explain_rows:
+        return 0, None
+
+    by_id: dict[str, int] = {}
+    for row in explain_rows:
+        if not isinstance(row, dict):
+            continue
+        scan_type = str(row.get("type") or "").strip().lower()
+        raw_rows = row.get("rows")
+        try:
+            rows_val = max(1, int(float(raw_rows))) if raw_rows is not None else 1
+        except (TypeError, ValueError):
+            rows_val = 1
+
+        table_name = str(row.get("table") or "?")
+        if scan_type in ("all", "index") and rows_val > EXPLAIN_MAX_SINGLE_SCAN_ROWS:
+            return rows_val, (
+                f"EXPLAIN 拒绝执行：表 `{table_name}` 命中 `{scan_type.upper()}` 扫描，"
+                f"预计扫描 {rows_val} 行（阈值 {EXPLAIN_MAX_SINGLE_SCAN_ROWS}）。"
+                "请先执行 `SHOW INDEX FROM 表名` 查看索引，改用有索引的字段作为条件，不要直接重试原 SQL。"
+            )
+
+        qid = str(row.get("id") or "1")
+        if qid not in by_id:
+            by_id[qid] = rows_val
+        else:
+            by_id[qid] *= rows_val
+
+    total = sum(by_id.values())
+    if total > max_total_rows:
+        return total, (
+            f"EXPLAIN 拒绝执行：预计总扫描行数 {total} 超过上限 {max_total_rows}。"
+            "请先执行 `SHOW INDEX` 优化查询条件后再查，不要直接重试原 SQL。"
+        )
+    return total, None
+
+
+def truncate_output(text: str) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= MAX_OUTPUT_BYTES:
+        return text
+    clipped = raw[:MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore")
+    return f"{clipped}\n\n[输出超过 200KB 已截断，请缩小查询范围]"
+
+
+def load_state() -> dict[str, Any]:
+    default_state: dict[str, Any] = {
+        "recent_timestamps": [],
+        "recent_timestamps_by_env": {},
+        "circuit_open_until": {},
+        "task_usage": {},
+    }
+    if not STATE_PATH.exists():
+        return default_state
+    try:
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("recent_timestamps", [])
+            if not isinstance(data.get("recent_timestamps_by_env"), dict):
+                data["recent_timestamps_by_env"] = {}
+            data.setdefault("circuit_open_until", {})
+            data.setdefault("task_usage", {})
+            return data
+    except Exception:
+        pass
+    return default_state
+
+
+def get_env_rate_bucket(state: dict[str, Any], env_name: str, now_ts: float) -> tuple[list[float], int, float]:
+    if env_name == "prod":
+        raw_list = state.get("recent_timestamps") or []
+        recent = [float(t) for t in raw_list if now_ts - float(t) < RATE_WINDOW_SEC]
+        state["recent_timestamps"] = recent
+        return recent, RATE_MAX_QUERIES, MIN_INTERVAL_SEC
+    by_env = state.setdefault("recent_timestamps_by_env", {})
+    raw_list = by_env.get(env_name) or []
+    recent = [float(t) for t in raw_list if now_ts - float(t) < RATE_WINDOW_SEC]
+    by_env[env_name] = recent
+    raw_inst = (load_config().get("sql_instances") or {}).get(env_name)
+    is_local_mysql = False
+    if isinstance(raw_inst, str) and raw_inst.strip().startswith(LOGIN_PATH_PREFIX):
+        is_local_mysql = True
+    elif isinstance(raw_inst, dict) and str(raw_inst.get("driver") or "").lower() in ("mysql-login-path", "mysql-dsn"):
+        is_local_mysql = True
+    limit = TEST_RATE_MAX_QUERIES if is_local_mysql else RATE_MAX_QUERIES
+    min_gap = TEST_MIN_INTERVAL_SEC if is_local_mysql else MIN_INTERVAL_SEC
+    return recent, limit, min_gap
+
+
+def _prune_task_usage(state: dict[str, Any], now_ts: float) -> dict[str, dict[str, Any]]:
+    raw = state.get("task_usage")
+    if not isinstance(raw, dict):
+        cleaned: dict[str, dict[str, Any]] = {}
+        state["task_usage"] = cleaned
+        return cleaned
+    cleaned = {}
+    for tid, rec in raw.items():
+        if not isinstance(rec, dict):
+            continue
+        updated = float(rec.get("updated_at") or 0)
+        if now_ts - updated <= TASK_USAGE_TTL_SEC:
+            cleaned[str(tid)] = {
+                "calls": int(rec.get("calls") or 0),
+                "rejects": int(rec.get("rejects") or 0),
+                "updated_at": updated,
+            }
+    state["task_usage"] = cleaned
+    return cleaned
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def save_state(state: dict[str, Any]) -> None:
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_name(f"{STATE_PATH.name}.tmp-{os.getpid()}")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, STATE_PATH)
+
+
+def write_audit_log(entry: dict[str, Any]) -> None:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    day = dt.datetime.now().strftime("%Y%m%d")
+    log_path = LOGS_DIR / f"sql-{day}.jsonl"
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _is_platform_connectivity_error(msg: str) -> bool:
+    lower = msg.lower()
+    keywords = (
+        "未登录",
+        "login",
+        "auth",
+        "token",
+        "cookie",
+        "unauthorized",
+        "forbidden",
+        "econnrefused",
+        "enotfound",
+        "etimedout",
+        "network",
+        "502",
+        "503",
+        "504",
+        "permission",
+    )
+    return any(k in lower for k in keywords)
+
+
+def run_db_query(instance_spec: Any, schema: str, sql: str) -> dict[str, Any]:
+    rows = execute_readonly_sql(instance_spec, schema, sql, timeout_sec=QUERY_TIMEOUT_SEC)
+    return {"ok": True, "data": rows}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="只读 SQL 查询守护工具")
+    parser.add_argument("--env", required=True, help="目标环境键（对应 config.json 的 sql_instances）")
+    parser.add_argument("--schema", required=True, help="目标库名")
+    parser.add_argument("--sql", required=True, help="单条只读 SQL")
+    args = parser.parse_args(argv)
+
+    cfg = load_config()
+    now_iso = dt.datetime.now().isoformat(timespec="seconds")
+    task_id = (os.environ.get("QABOT_TASK_ID") or "").strip()
+    task_max_calls = _env_positive_int("QABOT_TASK_MAX_SQL_CALLS", DEFAULT_TASK_MAX_CALLS)
+    task_max_rejects = _env_positive_int("QABOT_TASK_MAX_SQL_REJECTS", DEFAULT_TASK_MAX_REJECTS)
+
+    def _record_task_reject() -> None:
+        if not task_id:
+            return
+        try:
+            RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+            with LOCK_PATH.open("w", encoding="utf-8") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                st = load_state()
+                usage_map = _prune_task_usage(st, time.time())
+                rec = usage_map.setdefault(task_id, {"calls": 0, "rejects": 0, "updated_at": time.time()})
+                rec["rejects"] = int(rec.get("rejects") or 0) + 1
+                rec["updated_at"] = time.time()
+                save_state(st)
+        except Exception:
+            pass
+
+    def fail(
+        reason: str,
+        estimated_rows: int = 0,
+        duration_ms: int = 0,
+        tripped: bool = False,
+        *,
+        count_reject: bool = False,
+    ) -> int:
+        if count_reject:
+            _record_task_reject()
+        write_audit_log({
+            "time": now_iso,
+            "tool": "sqlq",
+            "env": args.env,
+            "schema": args.schema,
+            "sql": args.sql,
+            "estimated_rows": estimated_rows,
+            "duration_ms": duration_ms,
+            "status": "rejected",
+            "reason": reason,
+            "circuit_tripped": tripped,
+        })
+        print(reason, file=sys.stderr)
+        return 1
+
+    if cfg.get("sql_disabled", True) is True:
+        return fail("当前未开启只读查库功能（config.json 中 sql_disabled=true），请直接基于代码与日志回答，不要重试查库。")
+
+    allowed_schemas = {str(s).strip() for s in (cfg.get("sql_allowed_schemas") or []) if str(s).strip()}
+    if not allowed_schemas:
+        return fail("config.json 未配置 sql_allowed_schemas 白名单，已安全拒绝查库。", count_reject=True)
+    if args.schema not in allowed_schemas:
+        return fail(f"禁止查询库 `{args.schema}`，仅允许：{', '.join(sorted(allowed_schemas))}。", count_reject=True)
+
+    instances = cfg.get("sql_instances") or {}
+    instance_spec = instances.get(args.env)
+    if not instance_spec:
+        return fail(f"环境 `{args.env}` 尚未配置实例（请在 config.json 的 sql_instances.{args.env} 中补充），当前不可查。")
+    try:
+        resolve_instance_spec(instance_spec)
+    except Exception as exc:
+        return fail(f"实例 `{args.env}` 配置无效：{exc}")
+
+    try:
+        safe_sql, lead = validate_and_rewrite_sql(args.sql, allowed_schema=args.schema)
+    except SqlValidationError as exc:
+        return fail(str(exc), count_reject=True)
+
+    task_calls_after = 0
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    with LOCK_PATH.open("w", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        state = load_state()
+        now_ts = time.time()
+        usage_map = _prune_task_usage(state, now_ts)
+
+        if task_id:
+            rec = usage_map.get(task_id) or {"calls": 0, "rejects": 0}
+            if int(rec.get("calls") or 0) >= task_max_calls:
+                save_state(state)
+                return fail(
+                    f"当前单次问答查库已达上限（{task_max_calls} 次），已停止继续 sqlq；"
+                    "如需批量导出请直接调用 sqlx（不受此上限阻断），否则立即基于已有证据收口回复、给出待确认口径或可执行 SQL。"
+                )
+            if int(rec.get("rejects") or 0) >= task_max_rejects:
+                save_state(state)
+                return fail(
+                    f"当前单次问答已累计 {task_max_rejects} 次 SQL 被预检拦截，已停止继续试探查库；"
+                    "请立即基于已有证据收口回答并说明扫描限制。"
+                )
+
+        open_until = float((state.get("circuit_open_until") or {}).get(args.env, 0) or 0)
+        if open_until > now_ts:
+            remain = int(open_until - now_ts)
+            return fail(
+                f"环境 `{args.env}` 处于慢查询熔断保护期（剩余 {remain} 秒），暂拒绝全部查库请求，请不要重试。"
+            )
+
+        recent, env_rate_max, env_min_gap = get_env_rate_bucket(state, args.env, now_ts)
+        effective_rate_max = max(1, env_rate_max - 1) if task_id else env_rate_max
+        if len(recent) >= effective_rate_max:
+            save_state(state)
+            return fail(
+                f"5 分钟内 `{args.env}` 环境 sqlq 查库次数已达上限（{effective_rate_max} 次，已为 sqlx 保留导出额度），请稍后再试或先依据已有结论回答。"
+            )
+
+        if recent:
+            gap = now_ts - recent[-1]
+            if gap < env_min_gap:
+                time.sleep(env_min_gap - gap)
+                now_ts = time.time()
+
+        def _bump_task_reject_in_lock() -> None:
+            if not task_id:
+                return
+            t_rec = usage_map.setdefault(task_id, {"calls": 0, "rejects": 0, "updated_at": time.time()})
+            t_rec["rejects"] = int(t_rec.get("rejects") or 0) + 1
+            t_rec["updated_at"] = time.time()
+            save_state(state)
+
+        estimated_rows = 0
+        if lead == "SELECT":
+            try:
+                explain_payload = run_db_query(instance_spec, args.schema, f"EXPLAIN {safe_sql}")
+            except subprocess.TimeoutExpired:
+                state.setdefault("circuit_open_until", {})[args.env] = time.time() + CIRCUIT_BREAK_SEC
+                save_state(state)
+                return fail(
+                    f"EXPLAIN 预检超时（>{QUERY_TIMEOUT_SEC}s），已触发 `{args.env}` 10 分钟熔断保护，请不要重试。",
+                    tripped=True,
+                )
+            except Exception as exc:
+                msg = str(exc)
+                if _is_platform_connectivity_error(msg):
+                    return fail(f"数据库服务暂不可用或未授权，不要重试，请直接说明暂时无法查库。详情：{msg}")
+                _bump_task_reject_in_lock()
+                return fail(f"EXPLAIN 预检失败：{msg}")
+
+            explain_rows = explain_payload.get("data") or []
+            if isinstance(explain_rows, list):
+                estimated_rows, reject_reason = estimate_explain_rows(explain_rows)
+                if reject_reason:
+                    _bump_task_reject_in_lock()
+                    return fail(reject_reason, estimated_rows=estimated_rows)
+
+        now_exec = time.time()
+        recent.append(now_exec)
+        if args.env == "prod":
+            state["recent_timestamps"] = recent
+        else:
+            state.setdefault("recent_timestamps_by_env", {})[args.env] = recent
+        if task_id:
+            t_rec = usage_map.setdefault(task_id, {"calls": 0, "rejects": 0, "updated_at": now_exec})
+            t_rec["calls"] = int(t_rec.get("calls") or 0) + 1
+            t_rec["updated_at"] = now_exec
+            task_calls_after = t_rec["calls"]
+        save_state(state)
+
+        t0 = time.monotonic()
+        tripped = False
+        try:
+            result_payload = run_db_query(instance_spec, args.schema, safe_sql)
+        except subprocess.TimeoutExpired:
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            state.setdefault("circuit_open_until", {})[args.env] = time.time() + CIRCUIT_BREAK_SEC
+            save_state(state)
+            return fail(
+                f"查询超时（>{QUERY_TIMEOUT_SEC}s），已触发 `{args.env}` 10 分钟熔断，请不要重试，直接说明暂不可查。",
+                estimated_rows=estimated_rows,
+                duration_ms=duration_ms,
+                tripped=True,
+            )
+        except Exception as exc:
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            msg = str(exc)
+            if _is_platform_connectivity_error(msg):
+                return fail(
+                    f"数据库服务暂不可用，不要重试，请直接说明暂时无法查库。详情：{msg}",
+                    estimated_rows=estimated_rows,
+                    duration_ms=duration_ms,
+                )
+            if duration_ms > SLOW_THRESHOLD_SEC * 1000 or "timeout" in msg.lower() or "超时" in msg:
+                state.setdefault("circuit_open_until", {})[args.env] = time.time() + CIRCUIT_BREAK_SEC
+                save_state(state)
+                tripped = True
+            _bump_task_reject_in_lock()
+            return fail(
+                f"查询失败：{msg}",
+                estimated_rows=estimated_rows,
+                duration_ms=duration_ms,
+                tripped=tripped,
+            )
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        if duration_ms > SLOW_THRESHOLD_SEC * 1000:
+            state.setdefault("circuit_open_until", {})[args.env] = time.time() + CIRCUIT_BREAK_SEC
+            save_state(state)
+            tripped = True
+
+    write_audit_log({
+        "time": now_iso,
+        "tool": "sqlq",
+        "env": args.env,
+        "schema": args.schema,
+        "sql": safe_sql,
+        "estimated_rows": estimated_rows,
+        "duration_ms": duration_ms,
+        "status": "ok",
+        "reason": "slow_circuit_tripped" if tripped else "",
+        "circuit_tripped": tripped,
+    })
+
+    out_obj: dict[str, Any] = {
+        "ok": True,
+        "env": args.env,
+        "schema": args.schema,
+        "sql": safe_sql,
+        "estimated_rows": estimated_rows,
+        "duration_ms": duration_ms,
+        "slow_circuit_tripped": tripped,
+        "data": result_payload.get("data"),
+    }
+    if task_id:
+        out_obj["task_sql_remaining"] = max(0, task_max_calls - task_calls_after)
+    print(truncate_output(json.dumps(out_obj, ensure_ascii=False, indent=2)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

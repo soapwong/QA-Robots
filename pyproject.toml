@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qabot-sandbox"
+version = "0.1.0"
+description = "Read-only IM & CLI Q&A troubleshooting assistant powered by Claude Code sandbox and pluggable SQL/IM/Domain adapters"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+export = ["openpyxl>=3.1"]
+dev = ["pytest>=8.0"]

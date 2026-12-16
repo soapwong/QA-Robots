@@ -1,0 +1,24 @@
+{
+  "scope_description": "示例电商与订单系统",
+  "out_of_scope_description": "与已接入业务无关的通用编程题、无关生活闲聊，以及直接修改代码或写库的请求",
+  "direct_personal_rules": [
+    "纯生活闲聊、打招呼、收到/谢谢/好的等客套回应；",
+    "不包含提问或排查诉求的裸外部链接、会议通知或日常协作同步；",
+    "与已接入系统无关的通用编程作业或直接要求修改线上数据的诉求。"
+  ],
+  "business_examples": [
+    "- “订单号 ORD-10001 支付后一直未发货，帮我查下状态” -> {\"category\": \"BUSINESS\"}"
+  ],
+  "personal_examples": [
+    "- “下午 3 点在 2 号会议室开周会” -> {\"category\": \"PERSONAL\"}",
+    "- “收到，谢谢” -> {\"category\": \"PERSONAL\"}"
+  ],
+  "verifier_scope_hint": "仅围绕已接入仓库源码、knowledge 文档与只读数据库校验订单与权限口径。",
+  "complete_question_cues": [
+    "订单号",
+    "报错",
+    "失败",
+    "为什么",
+    "查一下"
+  ]
+}
