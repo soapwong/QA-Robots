@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hmac
 import http.server
 import json
 import os
@@ -73,7 +74,22 @@ class WebhookAdapter(IMAdapter):
         adapter = self
 
         class _Handler(http.server.BaseHTTPRequestHandler):
+            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+                resp = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
             def do_POST(self) -> None:  # noqa: N802
+                expected_tok = (os.environ.get(adapter.bearer_token_env) or "").strip()
+                if expected_tok:
+                    auth_header = (self.headers.get("Authorization") or "").strip()
+                    scheme, _, provided_tok = auth_header.partition(" ")
+                    if scheme.lower() != "bearer" or not hmac.compare_digest(provided_tok.strip(), expected_tok):
+                        self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                        return
                 length = int(self.headers.get("Content-Length") or "0")
                 body = self.rfile.read(max(0, min(length, 1024 * 1024)))
                 try:
@@ -81,15 +97,9 @@ class WebhookAdapter(IMAdapter):
                     if not isinstance(data, dict):
                         raise ValueError("JSON body must be an object")
                     adapter.push_event(data)
-                    resp = json.dumps({"ok": True}).encode("utf-8")
-                    self.send_response(200)
+                    self._send_json(200, {"ok": True})
                 except Exception as exc:
-                    resp = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
-                    self.send_response(400)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(resp)))
-                self.end_headers()
-                self.wfile.write(resp)
+                    self._send_json(400, {"ok": False, "error": str(exc)})
 
             def log_message(self, format: str, *args: Any) -> None:
                 return

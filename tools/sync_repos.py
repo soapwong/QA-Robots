@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 import subprocess
@@ -192,12 +195,13 @@ def main(argv: list[str] | None = None) -> int:
 
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     with LOCK_PATH.open("w", encoding="utf-8") as lf:
-        lock_flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if args.non_blocking else 0)
-        try:
-            fcntl.flock(lf.fileno(), lock_flags)
-        except BlockingIOError:
-            print("已有另一个 sync_repos 进程正在运行，本次跳过。")
-            return 0
+        if fcntl is not None:
+            lock_flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if args.non_blocking else 0)
+            try:
+                fcntl.flock(lf.fileno(), lock_flags)
+            except BlockingIOError:
+                print("已有另一个 sync_repos 进程正在运行，本次跳过。")
+                return 0
 
         REPOS_DIR.mkdir(parents=True, exist_ok=True)
         allow_checkout = True

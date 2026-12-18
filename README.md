@@ -47,6 +47,7 @@ flowchart TD
 ## 10 分钟本地快速上手（无需 IM，纯 CLI 体验）
 
 ### 1. 准备环境
+- **运行环境**：需在 **POSIX** 系统（Linux / macOS，或 Windows 下的 **WSL2**）中运行；因服务端与守护脚本依赖 `fcntl`、`SIGUSR1` 及 Bash 脚本 `scripts/qabot`，暂不支持原生 Windows 直接运行
 - Python >= 3.10
 - 已安装并配置好 [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code)（`claude` 命令可用）
 - 可选：`openpyxl`（用于 `sqlx` 导出 `.xlsx`，`pip install -e ".[export]"`）

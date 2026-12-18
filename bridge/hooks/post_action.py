@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import datetime as dt
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import importlib.util
 import json
 import os
@@ -184,7 +187,8 @@ class PostActionLedger:
         with self._mem_lock:
             self._lock_path.parent.mkdir(parents=True, exist_ok=True)
             with self._lock_path.open("a+", encoding="utf-8") as lf:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                if fcntl is not None:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
                 try:
                     data = self._read_unlocked()
                     items = list(data.get("items") or [])
@@ -192,7 +196,8 @@ class PostActionLedger:
                     data["items"] = items
                     self._write_unlocked(data)
                 finally:
-                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                    if fcntl is not None:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
         return entry
 
 

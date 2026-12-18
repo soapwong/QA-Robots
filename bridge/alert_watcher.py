@@ -6,7 +6,10 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import hmac
 import html
@@ -30,6 +33,8 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 sys.path = [p for p in sys.path if p != _SCRIPT_DIR]
 if _PKG_ROOT not in sys.path:
     sys.path.insert(0, _PKG_ROOT)
+
+from bridge.im_ring_buffer import apply_deterministic_output_guardrails  # noqa: E402
 
 MAX_RUNS_HISTORY = 60
 MAX_SAMPLE_MESSAGES = 5
@@ -55,12 +60,24 @@ LAMBDA_HASH_RE = re.compile(r"\$Lambda\$[0-9]+/(?:0x)?[0-9a-fA-F]+")
 JAVA_OBJ_HASH_RE = re.compile(r"(?<=[A-Za-z0-9_$])@[0-9a-fA-F]{6,12}\b")
 STACK_FRAME_RE = re.compile(r"\bat\s+([A-Za-z0-9_$<>.-]+)\([^)]*\)")
 SUMMARY_HEAD_RE = re.compile(r"【一句话根因】\s*[:：]?\s*(.+?)(?=\n\s*【|$)", re.DOTALL)
+CN_ID_CARD_RE = re.compile(r"(?<![0-9A-Za-z])\d{17}[\dXx](?![0-9A-Za-z])")
+CN_MOBILE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+QUERY_SECRET_RE = re.compile(
+    r"((?:access_token|webhook_secret|secret|sign|token|password|passwd)\s*[:=]\s*)([^\s&\"'`,;]+)",
+    re.IGNORECASE,
+)
+BEARER_SECRET_RE = re.compile(r"\bBearer\s+[A-Za-z0-9_.-]{12,}\b", re.IGNORECASE)
+DING_SEC_RE = re.compile(r"\bSEC[0-9a-fA-F]{16,}\b")
+MAX_DIGEST_ITEMS = 50
+DIGEST_RETENTION_DAYS = 14
 DEFAULT_SQL_YIELD_THRESHOLD = 12
 DEFAULT_REALTIME_YIELD_MAX_WAIT_SEC = 180.0
 DEFAULT_REALTIME_YIELD_POLL_SEC = 5.0
 
 _ACTIVE_RUNS_LOCK = threading.Lock()
 _ACTIVE_RUNS = 0
+_LEDGER_FALLBACK_LOCK = threading.RLock()
 
 
 def active_run_count() -> int:
@@ -92,6 +109,7 @@ def get_paths(bot_root: Path | str | None = None) -> dict[str, Path]:
         "logs_dir": runtime / "logs",
         "bridge_tasks": runtime / "bridge-tasks.json",
         "sql_state": runtime / "sql-state.json",
+        "alerts_digest": root / "bot-workspace" / "kb" / "_auto" / "active-alerts.md",
     }
 
 
@@ -99,15 +117,19 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
-def _atomic_write_json(path: Path, data: Any, mode: int | None = None) -> None:
+def _atomic_write_text(path: Path, content: str, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{threading.get_ident()}")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(content, encoding="utf-8")
     if mode is not None:
         os.chmod(tmp, mode)
     os.replace(tmp, path)
     if mode is not None:
         os.chmod(path, mode)
+
+
+def _atomic_write_json(path: Path, data: Any, mode: int | None = None) -> None:
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=mode)
 
 
 def _safe_read_json(path: Path, default: Any) -> Any:
@@ -124,12 +146,18 @@ def ledger_lock(bot_root: Path | str | None = None) -> Iterator[None]:
     paths = get_paths(bot_root)
     lock_path = paths["lock"]
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "a+", encoding="utf-8") as fp:
-        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
-        try:
+    if fcntl is not None:
+        with open(lock_path, "a+", encoding="utf-8") as fp:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+    else:
+        with _LEDGER_FALLBACK_LOCK:
+            with open(lock_path, "a+", encoding="utf-8"):
+                pass
             yield
-        finally:
-            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
 
 
 def mask_webhook_url(url: str) -> str:
@@ -176,12 +204,118 @@ def load_ledger(bot_root: Path | str | None = None) -> dict[str, Any]:
     return base
 
 
+def _sanitize_digest_text(text: str) -> str:
+    cleaned = apply_deterministic_output_guardrails(str(text or ""))
+    cleaned = QUERY_SECRET_RE.sub(r"\1[REDACTED_SECRET]", cleaned)
+    cleaned = BEARER_SECRET_RE.sub("Bearer [REDACTED_SECRET]", cleaned)
+    cleaned = DING_SEC_RE.sub("[REDACTED_SECRET]", cleaned)
+    cleaned = EMAIL_RE.sub("<EMAIL>", cleaned)
+    cleaned = CN_ID_CARD_RE.sub("<ID_CARD>", cleaned)
+    cleaned = CN_MOBILE_RE.sub("<PHONE>", cleaned)
+    return cleaned
+
+
+def _sanitize_digest_inline(text: str) -> str:
+    return re.sub(r"\s+", " ", _sanitize_digest_text(text)).strip()
+
+
+def sync_sanitized_alerts_digest(
+    ledger: dict[str, Any] | None = None,
+    *,
+    bot_root: Path | str | None = None,
+) -> Path:
+    """将告警台账投影为脱敏的活跃告警 Markdown 摘要（严禁读取或输出 alert-webhooks.json）。"""
+    paths = get_paths(bot_root)
+    out_path = paths["alerts_digest"]
+    active_ledger = ledger if isinstance(ledger, dict) else load_ledger(bot_root)
+    raw_items = active_ledger.get("items")
+    items_map = raw_items if isinstance(raw_items, dict) else {}
+
+    cutoff_date = (dt.date.today() - dt.timedelta(days=DIGEST_RETENTION_DAYS)).isoformat()
+    active_statuses = {"open", "regressed", "investigating", "analyzed", "ignored"}
+
+    selected: list[dict[str, Any]] = []
+    for raw_id, raw_item in items_map.items():
+        if not isinstance(raw_item, dict):
+            continue
+        item_status = str(raw_item.get("status") or "open").strip().lower()
+        last_seen_date = str(raw_item.get("last_seen_date") or "").strip()
+        if item_status in active_statuses or (last_seen_date and last_seen_date >= cutoff_date):
+            item_copy = dict(raw_item)
+            if not item_copy.get("id"):
+                item_copy["id"] = str(raw_id)
+            selected.append(item_copy)
+
+    selected.sort(
+        key=lambda it: (
+            str(it.get("last_seen_date") or ""),
+            str(it.get("last_seen_at") or ""),
+            str(it.get("id") or ""),
+        ),
+        reverse=True,
+    )
+    selected = selected[:MAX_DIGEST_ITEMS]
+
+    lines: list[str] = [
+        "# 近期线上告警摘要（自动同步脱敏投影）",
+        "",
+        "> 本文件由 `alert_watcher` 自动从告警台账脱敏投影，供只读排障检索参考（不含任何 Webhook 凭据）。",
+    ]
+
+    if not selected:
+        lines.extend(["", "当前暂无近期活跃告警记录。"])
+    else:
+        for it in selected:
+            item_id = _sanitize_digest_inline(str(it.get("id") or "unknown"))
+            app_name = _sanitize_digest_inline(str(it.get("app_name") or "unknown-app"))
+            status = _sanitize_digest_inline(str(it.get("status") or "open"))
+            last_seen_date = _sanitize_digest_inline(str(it.get("last_seen_date") or ""))
+            total_hits = int(it.get("total_hits") or 0)
+            error_tpl = _sanitize_digest_inline(str(it.get("error_template") or ""))
+            latest_trace = _sanitize_digest_inline(str(it.get("latest_trace_id") or ""))
+            raw_traces = it.get("sample_trace_ids") if isinstance(it.get("sample_trace_ids"), list) else []
+            clean_traces = [_sanitize_digest_inline(str(t)) for t in raw_traces if str(t or "").strip()]
+            inv = it.get("investigation") if isinstance(it.get("investigation"), dict) else {}
+            inv_summary = _sanitize_digest_inline(str(inv.get("summary") or "")) or "暂无排查摘要"
+            note = _sanitize_digest_inline(str(it.get("note") or "")) or "无"
+
+            trace_parts: list[str] = []
+            if latest_trace:
+                trace_parts.append(f"latest=`{latest_trace}`")
+            if clean_traces:
+                trace_parts.append("samples=" + ", ".join(f"`{t}`" for t in clean_traces[:MAX_SAMPLE_TRACE_IDS]))
+            trace_display = " | ".join(trace_parts) if trace_parts else "无"
+
+            lines.extend(
+                [
+                    "",
+                    f"## [{item_id}] {app_name} (`{status}`)",
+                    f"- **告警 ID**: `{item_id}`",
+                    f"- **应用名称**: `{app_name}`",
+                    f"- **状态**: `{status}`",
+                    f"- **最近出现日期**: `{last_seen_date or '未知'}`（累计命中 {total_hits} 次）",
+                    f"- **报错模板**: `{error_tpl}`",
+                    f"- **关联 traceId**: {trace_display}",
+                    f"- **自动排查摘要**: {inv_summary}",
+                    f"- **值班备注**: {note}",
+                ]
+            )
+
+    final_md = _sanitize_digest_text("\n".join(lines)) + "\n"
+    _atomic_write_text(out_path, final_md)
+    return out_path
+
+
 def save_ledger(ledger: dict[str, Any], bot_root: Path | str | None = None) -> dict[str, Any]:
     paths = get_paths(bot_root)
     ledger["updated_at"] = _now_ms()
     if len(ledger.get("runs") or []) > MAX_RUNS_HISTORY:
         ledger["runs"] = ledger["runs"][:MAX_RUNS_HISTORY]
     _atomic_write_json(paths["ledger"], ledger)
+    try:
+        sync_sanitized_alerts_digest(ledger, bot_root=bot_root)
+    except Exception:
+        pass
     return ledger
 
 
@@ -1204,6 +1338,8 @@ def main(argv: list[str] | None = None) -> int:
     p_inv = sub.add_parser("investigate", help="对单条告警执行只读排查")
     p_inv.add_argument("alert_id", help="告警 ID（如 alrt_xxx）")
 
+    sub.add_parser("sync-digest", help="从告警台账生成脱敏活跃告警摘要 Markdown")
+
     args = parser.parse_args(argv)
     bot_root = get_paths()["bot_root"]
 
@@ -1237,6 +1373,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "investigate":
         item = investigate_alert_item(args.alert_id, bot_root=bot_root)
         print(json.dumps({"ok": True, "item": item}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "sync-digest":
+        digest_path = sync_sanitized_alerts_digest(bot_root=bot_root)
+        print(json.dumps({"ok": True, "path": str(digest_path)}, ensure_ascii=False))
         return 0
 
     return 2

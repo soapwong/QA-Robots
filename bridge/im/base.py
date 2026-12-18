@@ -127,6 +127,10 @@ class IMAdapter(ABC):
     ) -> SendResult:
         """向群聊或单聊发送文本消息（支持引用回复）。"""
 
+    def update_text(self, target: ReplyTarget, message_id: str, content: str) -> bool:
+        """原地更新已发送的消息文本；不支持消息编辑的渠道返回 False。"""
+        return False
+
     def send_file(self, target: ReplyTarget, file_path: Path) -> SendResult:
         """向会话发送附件文件；不支持文件发送的适配器可抛出 NotImplementedError。"""
         raise NotImplementedError(f"{self.name} 适配器暂不支持发送文件: {file_path.name}")

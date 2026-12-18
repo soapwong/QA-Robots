@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -159,8 +160,14 @@ def get_sensitive_path_patterns(bot_root: Path | None = None) -> list[str]:
     ]
 
 
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_TOKEN_SPLIT_RE = re.compile(r"[\s_\-]+")
+
+
 def to_permission_path(pat: str) -> str:
-    """Claude Code 权限规则中单个 `/` 开头表示相对 settings 文件目录，文件系统绝对路径必须写成 `//`。"""
+    """Claude Code 权限规则中单个 `/` 开头表示相对 settings 文件目录，POSIX 绝对路径必须写成 `//`；Windows 盘符路径统一转换为 `/` 分隔符。"""
+    if _WIN_DRIVE_RE.match(pat):
+        return pat.replace("\\", "/")
     if pat.startswith("/") and not pat.startswith("//"):
         return "/" + pat
     return pat
@@ -254,7 +261,8 @@ def load_dws_readonly_paths(
                 continue
             if any(lower.startswith(p) for p in DWS_BLOCKED_PREFIXES):
                 continue
-            if any(tok in lower for tok in DWS_BLOCKED_TOKENS):
+            tokens = {t for t in _TOKEN_SPLIT_RE.split(lower) if t}
+            if any(tok in tokens for tok in DWS_BLOCKED_TOKENS):
                 continue
             paths.append(cli_path)
 

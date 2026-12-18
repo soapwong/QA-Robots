@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 import re
@@ -541,7 +544,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
             with LOCK_PATH.open("w", encoding="utf-8") as lf:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                if fcntl is not None:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
                 st = load_state()
                 usage_map = _prune_task_usage(st, time.time())
                 rec = usage_map.setdefault(task_id, {"calls": 0, "rejects": 0, "updated_at": time.time()})
@@ -602,7 +606,8 @@ def main(argv: list[str] | None = None) -> int:
     task_calls_after = 0
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     with LOCK_PATH.open("w", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         state = load_state()
         now_ts = time.time()
         usage_map = _prune_task_usage(state, now_ts)

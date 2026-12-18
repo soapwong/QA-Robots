@@ -28,9 +28,10 @@ class TestSettingsGenerator(unittest.TestCase):
             allow = perms["allow"]
             deny = perms["deny"]
 
-            # Double-slash prefix for absolute path in Claude Code permission rules
-            ws_double = "//" + str((root / "bot-workspace").resolve()).lstrip("/")
-            self.assertIn(f"Read({ws_double}/**)", allow)
+            # Double-slash prefix for POSIX absolute paths; forward-slash drive paths on Windows
+            ws_posix = (root / "bot-workspace").resolve().as_posix()
+            ws_rule = ("//" + ws_posix.lstrip("/")) if ws_posix.startswith("/") else ws_posix
+            self.assertIn(f"Read({ws_rule}/**)", allow)
 
             # SQL enabled & custom readonly CLI
             self.assertIn("Bash(gitq *)", allow)
@@ -50,6 +51,59 @@ class TestSettingsGenerator(unittest.TestCase):
             self.assertIn("Bash(sleep *)", deny)
             self.assertIn("Bash(kubectl delete *)", deny)
             self.assertIn("Read(//opt/secrets/**)", deny)
+
+    def test_to_permission_path_posix_and_windows(self) -> None:
+        self.assertEqual(gen_settings.to_permission_path("/opt/secrets/**"), "//opt/secrets/**")
+        self.assertEqual(gen_settings.to_permission_path("//**/.env"), "//**/.env")
+        self.assertEqual(gen_settings.to_permission_path("~/.ssh/**"), "~/.ssh/**")
+        self.assertEqual(gen_settings.to_permission_path("**/.env"), "**/.env")
+        self.assertEqual(
+            gen_settings.to_permission_path(r"C:\work\bot-workspace"),
+            "C:/work/bot-workspace",
+        )
+        self.assertEqual(
+            gen_settings.to_permission_path("D:/work/repo/.env"),
+            "D:/work/repo/.env",
+        )
+
+    def test_load_dws_readonly_paths_token_boundary(self) -> None:
+        schema = {
+            "products": [
+                {
+                    "tools": [
+                        # Non-blocked words containing set/put/stop/move substrings
+                        {"effect": "read", "cli_path": "doc dataset list"},
+                        {"effect": "read", "cli_path": "sheet output get"},
+                        {"effect": "read", "cli_path": "wiki setup info"},
+                        {"effect": "read", "cli_path": "aitable stopwatch-read"},
+                        # Actual blocked verbs (space, hyphen, underscore separated)
+                        {"effect": "read", "cli_path": "doc set title"},
+                        {"effect": "read", "cli_path": "doc content-put"},
+                        {"effect": "read", "cli_path": "wiki page_move"},
+                        {"effect": "read", "cli_path": "aitable job-stop"},
+                        {"effect": "read", "cli_path": "sheet row_delete"},
+                        # Write effect or non-whitelisted product
+                        {"effect": "write", "cli_path": "doc dataset update"},
+                        {"effect": "read", "cli_path": "mail dataset list"},
+                    ]
+                }
+            ]
+        }
+        paths = gen_settings.load_dws_readonly_paths(schema_json=schema)
+        self.assertIn("doc dataset list", paths)
+        self.assertIn("sheet output get", paths)
+        self.assertIn("wiki setup info", paths)
+        self.assertIn("aitable stopwatch-read", paths)
+        for blocked in (
+            "doc set title",
+            "doc content-put",
+            "wiki page_move",
+            "aitable job-stop",
+            "sheet row_delete",
+            "doc dataset update",
+            "mail dataset list",
+        ):
+            self.assertNotIn(blocked, paths)
 
     def test_dws_missing_gracefully_returns_empty(self) -> None:
         with mock.patch("tools.gen_settings.subprocess.run", side_effect=FileNotFoundError("no dws")):

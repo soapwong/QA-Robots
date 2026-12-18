@@ -1,7 +1,13 @@
 import json
+import os
+import socket
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -122,6 +128,85 @@ class TestIMAdapter(unittest.TestCase):
         self.assertEqual(ev.conversation_id, "c1")
         self.assertTrue(ev.is_direct)
         self.assertEqual(ev.content, "hello")
+
+    def test_webhook_bearer_auth_pass_fail_and_unset(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        env_name = "TEST_WEBHOOK_BEARER_TOKEN"
+        adapter = WebhookAdapter({
+            "im": {
+                "adapter": "webhook",
+                "webhook": {
+                    "listen_host": "127.0.0.1",
+                    "listen_port": port,
+                    "bearer_token_env": env_name,
+                },
+            }
+        })
+        spec = adapter.build_stream_specs({"im": {"webhook": {"listen_host": "127.0.0.1", "listen_port": port}}})[0]
+        stop_event = threading.Event()
+        ready_event = threading.Event()
+        received = []
+
+        def _log(msg: str) -> None:
+            if msg.startswith("WEBHOOK_LISTEN "):
+                ready_event.set()
+
+        def _consume() -> None:
+            for ev in adapter.iter_events(spec, stop_event, log_fn=_log):
+                received.append(ev)
+
+        th = threading.Thread(target=_consume, daemon=True)
+        th.start()
+        self.assertTrue(ready_event.wait(timeout=3.0))
+
+        url = f"http://127.0.0.1:{port}/webhook/im"
+
+        def _post(payload: dict, headers: dict[str, str] | None = None) -> tuple[int, dict]:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", **(headers or {})},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                return err.code, json.loads(err.read().decode("utf-8"))
+
+        try:
+            with mock.patch.dict(os.environ, {env_name: "secret-tok-123"}, clear=False):
+                code, body = _post({"message_id": "m_noauth", "text": "hi"})
+                self.assertEqual(code, 401)
+                self.assertFalse(body["ok"])
+
+                code, body = _post({"message_id": "m_wrong", "text": "hi"}, {"Authorization": "Bearer wrong-tok"})
+                self.assertEqual(code, 401)
+                self.assertFalse(body["ok"])
+
+                code, body = _post({"message_id": "m_scheme", "text": "hi"}, {"Authorization": "Basic secret-tok-123"})
+                self.assertEqual(code, 401)
+                self.assertFalse(body["ok"])
+
+                code, body = _post({"message_id": "m_ok", "text": "authorized"}, {"Authorization": "Bearer secret-tok-123"})
+                self.assertEqual(code, 200)
+                self.assertTrue(body["ok"])
+
+            with mock.patch.dict(os.environ, {env_name: ""}, clear=False):
+                code, body = _post({"message_id": "m_unset", "text": "open"})
+                self.assertEqual(code, 200)
+                self.assertTrue(body["ok"])
+
+            deadline = time.monotonic() + 2.0
+            while len(received) < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual([ev.message_id for ev in received], ["m_ok", "m_unset"])
+        finally:
+            stop_event.set()
+            th.join(timeout=3.0)
 
 
 if __name__ == "__main__":
